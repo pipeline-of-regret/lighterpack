@@ -2,69 +2,51 @@ const bcrypt = require('bcryptjs');
 const express = require('express');
 
 const router = express.Router();
-const mongojs = require('mongojs');
 const config = require('config');
 const { logWithRequest } = require('./log.js');
 
-const collections = ['users', 'libraries'];
-const db = mongojs(config.get('databaseUrl'), collections);
-
+const { getDb } = require('./db.js');
 const { authenticateModerator } = require('./auth.js');
 
 function escapeRegExp(text) {
     return text.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
 }
 
-function search(req, res) {
+async function search(req, res) {
     const searchQuery = escapeRegExp(String(req.query.q).toLowerCase().trim());
-    const nameSearch = new Promise((resolve, reject) => {
-        db.users.find({ username: { $regex: `${searchQuery}.*`, $options: 'si' } }, (err, users) => {
-            if (err) {
-                return reject(err);
-            }
-            return resolve(users);
-        });
-    });
+    try {
+        const db = getDb();
+        const [nameResult, emailResult] = await Promise.all([
+            db.collection('users').find({ username: { $regex: `${searchQuery}.*`, $options: 'si' } }).toArray(),
+            db.collection('users').find({ email: { $regex: `${searchQuery}.*`, $options: 'si' } }).toArray(),
+        ]);
 
-    const emailSearch = new Promise((resolve, reject) => {
-        db.users.find({ email: { $regex: `${searchQuery}.*`, $options: 'si' } }, (err, users) => {
-            if (err) {
-                return reject(err);
-            }
-            return resolve(users);
-        });
-    });
+        const allResults = [].concat(nameResult).concat(emailResult)
+            .map((user) => ({
+                username: user.username,
+                library: user.library,
+                email: user.email,
+            }));
 
-    Promise.all([nameSearch, emailSearch])
-        .then(([nameResult, emailResult]) => {
-            const allResults = [].concat(nameResult).concat(emailResult)
-                .map((user) => ({
-                    username: user.username,
-                    library: user.library,
-                    email: user.email,
-                }));
-
-            res.json({ results: allResults });
-        })
-        .catch((err) => {
-            logWithRequest(req, err);
-            res.status(500).json({ message: err });
-        });
+        res.json({ results: allResults });
+    } catch (err) {
+        logWithRequest(req, err);
+        res.status(500).json({ message: err });
+    }
 }
 
 router.get('/moderation/search', (req, res) => {
     authenticateModerator(req, res, search);
 });
 
-function resetPassword(req, res) {
+async function resetPassword(req, res) {
     const username = String(req.body.username).toLowerCase().trim();
     logWithRequest(req, { message: 'MODERATION Reset password start', username });
 
-    db.users.find({ username }, (err, users) => {
-        if (err) {
-            logWithRequest(req, { message: 'MODERATION Reset password lookup error', username });
-            return res.status(500).json({ message: 'An error occurred' });
-        } if (!users.length) {
+    try {
+        const db = getDb();
+        const users = await db.collection('users').find({ username }).toArray();
+        if (!users.length) {
             logWithRequest(req, { message: 'MODERATION Reset password for unknown', username });
             return res.status(500).json({ message: 'An error occurred.' });
         }
@@ -73,40 +55,45 @@ function resetPassword(req, res) {
             const newPassword = buf.toString('hex');
 
             bcrypt.genSalt(10, (err, salt) => {
-                bcrypt.hash(newPassword, salt, (err, hash) => {
+                bcrypt.hash(newPassword, salt, async (err, hash) => {
                     user.password = hash;
-                    db.users.save(user);
+                    await db.collection('users').replaceOne({ _id: user._id }, user, { upsert: true });
                     const out = { newPassword };
                     logWithRequest(req, { message: 'MODERATION password changed', username });
                     return res.status(200).json(out);
                 });
             });
         });
-    });
+    } catch (err) {
+        logWithRequest(req, { message: 'MODERATION Reset password lookup error', username });
+        return res.status(500).json({ message: 'An error occurred' });
+    }
 }
 
 router.post('/moderation/reset-password', (req, res) => {
     authenticateModerator(req, res, resetPassword);
 });
 
-function clearSession(req, res) {
+async function clearSession(req, res) {
     const username = String(req.body.username).toLowerCase().trim();
     logWithRequest(req, { message: 'MODERATION Clear session start', username });
 
-    db.users.find({ username }, (err, users) => {
-        if (err) {
-            logWithRequest(req, { message: 'MODERATION Clear session lookup error', username });
-            return res.status(500).json({ message: 'An error occurred' });
-        } if (!users.length) {
+    try {
+        const db = getDb();
+        const users = await db.collection('users').find({ username }).toArray();
+        if (!users.length) {
             logWithRequest(req, { message: 'MODERATION Clear session for unknown', username });
             return res.status(500).json({ message: 'An error occurred.' });
         }
         const user = users[0];
         user.token = '';
-        db.users.save(user);
+        await db.collection('users').replaceOne({ _id: user._id }, user, { upsert: true });
         logWithRequest(req, { message: 'MODERATION  Clear session succeeded', username });
         return res.status(200);
-    });
+    } catch (err) {
+        logWithRequest(req, { message: 'MODERATION Clear session lookup error', username });
+        return res.status(500).json({ message: 'An error occurred' });
+    }
 }
 
 router.post('/moderation/clear-session', (req, res) => {

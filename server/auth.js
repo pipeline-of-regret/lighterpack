@@ -1,10 +1,8 @@
 const fs = require('fs');
 const path = require('path');
 const config = require('config');
-const mongojs = require('mongojs');
 
-const collections = ['users', 'libraries'];
-const db = mongojs(config.get('databaseUrl'), collections);
+const { getDb } = require('./db.js');
 
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
@@ -24,7 +22,7 @@ const authenticateModerator = function (req, res, callback) {
     });
 };
 
-const authenticateUser = function (req, res, callback) {
+const authenticateUser = async function (req, res, callback) {
     if (!req.cookies.lp && (!req.body.username || !req.body.password)) {
         return res.status(401).json({ message: 'Please log in.' });
     }
@@ -45,26 +43,28 @@ const authenticateUser = function (req, res, callback) {
                 }
             });
     } else {
-        db.users.find({ token: req.cookies.lp }, (err, users) => {
-            if (err) {
-                logWithRequest(req, { message: 'Error on authenticateUser else', error: err });
-                return res.status(500).json({ message: 'An error occurred, please try again later.' });
-            } if (!users || !users.length) {
+        try {
+            const db = getDb();
+            const users = await db.collection('users').find({ token: req.cookies.lp }).toArray();
+            if (!users || !users.length) {
                 logWithRequest(req, { message: 'bad cookie!' });
                 return res.status(404).json({ message: 'Please log in again.' });
             }
             req.lighterpackusername = users[0].username || 'UNKNOWN';
             callback(req, res, users[0]);
-        });
+        } catch (err) {
+            logWithRequest(req, { message: 'Error on authenticateUser else', error: err });
+            return res.status(500).json({ message: 'An error occurred, please try again later.' });
+        }
     }
 };
 
 const verifyPassword = function (username, password) {
-    return new Promise((resolve, reject) => {
-        db.users.find({ username }, (err, users) => {
-            if (err) {
-                return reject({ code: 500, message: 'An error occurred, please try again later.' });
-            } if (!users || !users.length) {
+    return new Promise(async (resolve, reject) => {
+        try {
+            const db = getDb();
+            const users = await db.collection('users').find({ username }).toArray();
+            if (!users || !users.length) {
                 return reject({ code: 404, message: 'Invalid username and/or password.' });
             }
 
@@ -97,12 +97,12 @@ const verifyPassword = function (username, password) {
                                 if (err) {
                                     return reject({ code: 500, message: 'An error occurred, please try again later.' });
                                 }
-                                bcrypt.hash(password, salt, (err, hash) => {
+                                bcrypt.hash(password, salt, async (err, hash) => {
                                     if (err) {
                                         return reject({ code: 500, message: 'An error occurred, please try again later.' });
                                     }
                                     user.password = hash;
-                                    db.users.save(user);
+                                    await db.collection('users').replaceOne({ _id: user._id }, user, { upsert: true });
                                     resolve(user);
                                 });
                             });
@@ -112,15 +112,18 @@ const verifyPassword = function (username, password) {
                     resolve(user);
                 }
             });
-        });
+        } catch (err) {
+            reject({ code: 500, message: 'An error occurred, please try again later.' });
+        }
     });
 };
 
 const generateSession = function (req, res, user, callback) {
-    crypto.randomBytes(48, (ex, buf) => {
+    crypto.randomBytes(48, async (ex, buf) => {
         const token = buf.toString('hex');
         user.token = token;
-        db.users.save(user);
+        const db = getDb();
+        await db.collection('users').replaceOne({ _id: user._id }, user, { upsert: true });
         res.cookie('lp', token, { path: '/', maxAge: 365 * 24 * 60 * 1000 });
         callback(req, res, user);
     });

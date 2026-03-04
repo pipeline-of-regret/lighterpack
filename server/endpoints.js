@@ -8,10 +8,10 @@ const router = express.Router();
 const fs = require('fs');
 const request = require('request');
 const formidable = require('formidable');
-const mongojs = require('mongojs');
 const config = require('config');
 const { logWithRequest } = require('./log.js');
 
+const { getDb } = require('./db.js');
 const { authenticateUser, verifyPassword } = require('./auth.js');
 
 let mailgun;
@@ -19,9 +19,6 @@ let mailgun;
 if (config.get('mailgunAPIKey')) {
     mailgun = require('mailgun-js')({ apiKey: config.get('mailgunAPIKey'), domain: config.get('mailgunDomain') });
 }
-
-const collections = ['users', 'libraries'];
-const db = mongojs(config.get('databaseUrl'), collections);
 
 const dataTypes = require('../client/dataTypes.js');
 
@@ -33,7 +30,7 @@ const Library = dataTypes.Library;
 // one day in many years this can go away.
 eval(`${fs.readFileSync(path.join(__dirname, './sha3.js'))}`);
 
-router.post('/register', (req, res) => {
+router.post('/register', async (req, res) => {
     const username = String(req.body.username).toLowerCase().trim();
     const password = String(req.body.password);
     let email = String(req.body.email);
@@ -68,63 +65,66 @@ router.post('/register', (req, res) => {
 
     logWithRequest(req, { message: 'Attempting to register', username });
 
-    db.users.find({ username }, (err, users) => {
-        if (err || users.length) {
+    try {
+        const db = getDb();
+        const existingUsers = await db.collection('users').find({ username }).toArray();
+        if (existingUsers.length) {
             logWithRequest(req, { message: 'User exists', username });
             return res.status(400).json({ errors: [{ field: 'username', message: 'That username already exists, please pick a different username.' }] });
         }
 
-        db.users.find({ email }, (err, users) => {
-            if (err || users.length) {
-                logWithRequest(req, { message: 'User email exists', email });
-                return res.status(400).json({ errors: [{ field: 'email', message: 'A user with that email already exists.' }] });
+        const existingEmails = await db.collection('users').find({ email }).toArray();
+        if (existingEmails.length) {
+            logWithRequest(req, { message: 'User email exists', email });
+            return res.status(400).json({ errors: [{ field: 'email', message: 'A user with that email already exists.' }] });
+        }
+
+        const salt = await new Promise((resolve, reject) => bcrypt.genSalt(10, (err, s) => err ? reject(err) : resolve(s)));
+        const hash = await new Promise((resolve, reject) => bcrypt.hash(password, salt, (err, h) => err ? reject(err) : resolve(h)));
+        const buf = await new Promise((resolve, reject) => crypto.randomBytes(48, (err, b) => err ? reject(err) : resolve(b)));
+        const token = buf.toString('hex');
+
+        let library;
+        if (req.body.library) {
+            try {
+                library = JSON.parse(req.body.library);
+            } catch (e) {
+                logWithRequest(req, { message: 'Library parsing issue', username });
+                return res.status(400).json({ errors: [{ message: 'Unable to parse your library. Contact support.' }] });
             }
+        } else {
+            library = new Library().save();
+        }
 
-            bcrypt.genSalt(10, (err, salt) => {
-                bcrypt.hash(password, salt, (err, hash) => {
-                    crypto.randomBytes(48, (ex, buf) => {
-                        const token = buf.toString('hex');
-                        let library;
-                        if (req.body.library) {
-                            try {
-                                library = JSON.parse(req.body.library);
-                            } catch (e) {
-                                logWithRequest(req, { message: 'Library parsing issue', username });
-                                return res.status(400).json({ errors: [{ message: 'Unable to parse your library. Contact support.' }] });
-                            }
-                        } else {
-                            library = new Library().save();
-                        }
-
-                        const newUser = {
-                            username,
-                            password: hash,
-                            email,
-                            token,
-                            library,
-                            syncToken: 0,
-                        };
-                        logWithRequest(req, { message: 'Saving new user', username });
-                        db.users.save(newUser);
-                        const out = { username, library: JSON.stringify(newUser.library), syncToken: 0 };
-                        res.cookie('lp', token, { path: '/', maxAge: 365 * 24 * 60 * 1000 });
-                        return res.status(200).json(out);
-                    });
-                });
-            });
-        });
-    });
+        const newUser = {
+            username,
+            password: hash,
+            email,
+            token,
+            library,
+            syncToken: 0,
+        };
+        logWithRequest(req, { message: 'Saving new user', username });
+        await db.collection('users').insertOne(newUser);
+        const out = { username, library: JSON.stringify(newUser.library), syncToken: 0 };
+        res.cookie('lp', token, { path: '/', maxAge: 365 * 24 * 60 * 1000 });
+        return res.status(200).json(out);
+    } catch (err) {
+        logWithRequest(req, { message: 'Register error', error: err });
+        return res.status(500).json({ message: 'An error occurred, please try again later.' });
+    }
 });
 
 router.post('/signin', (req, res) => {
     authenticateUser(req, res, returnLibrary);
 });
 
-function returnLibrary(req, res, user) {
+async function returnLibrary(req, res, user) {
     logWithRequest(req, { message: 'signed in', username: user.username });
     if (!user.syncToken) {
         user.syncToken = 0;
-        db.users.save(user);
+        const db = getDb();
+        await db.collection('users').replaceOne({ _id: user._id }, user, { upsert: true });
     }
     return res.json({ username: user.username, library: JSON.stringify(user.library), syncToken: user.syncToken });
 }
@@ -133,7 +133,7 @@ router.post('/saveLibrary', (req, res) => {
     authenticateUser(req, res, saveLibrary);
 });
 
-function saveLibrary(req, res, user) {
+async function saveLibrary(req, res, user) {
     if (typeof req.body.syncToken === 'undefined') {
         logWithRequest(req, { message: 'Missing syncToken', username: user.username });
         return res.status(400).send('Please refresh this page to upgrade to the latest version of LighterPack.');
@@ -163,43 +163,43 @@ function saveLibrary(req, res, user) {
 
     user.library = library;
     user.syncToken++;
-    db.users.save(user, () => {
-        logWithRequest(req, { message: 'saved library', username: user.username });
+    const db = getDb();
+    await db.collection('users').replaceOne({ _id: user._id }, user, { upsert: true });
+    logWithRequest(req, { message: 'saved library', username: user.username });
 
-        return res.status(200).json({ message: 'success', syncToken: user.syncToken });
-    });
+    return res.status(200).json({ message: 'success', syncToken: user.syncToken });
 }
 
 router.post('/externalId', (req, res) => {
     authenticateUser(req, res, externalId);
 });
 
-function externalId(req, res, user) {
+async function externalId(req, res, user) {
     const id = generate('1234567890abcdefghijklmnopqrstuvwxyz', 6);
     logWithRequest(req, { message: 'Id generated', id });
 
-    db.users.find({ 'library.lists.externalId': id }, (err, users) => {
-        if (err) {
-            logWithRequest(req, { message: 'Id lookup error', id });
-            res.status(500).send('An error occurred.');
-            return;
-        }
+    try {
+        const db = getDb();
+        const users = await db.collection('users').find({ 'library.lists.externalId': id }).toArray();
 
         if (!users.length) {
             if (typeof user.externalIds === 'undefined') user.externalIds = [id];
             else user.externalIds.push(id);
 
-            db.users.save(user);
+            await db.collection('users').replaceOne({ _id: user._id }, user, { upsert: true });
             logWithRequest(req, { message: 'Id saved', id, username: user.username });
             res.status(200).json({ externalId: id });
         } else {
             logWithRequest(req, { message: 'Id collision detected', id });
             externalId(req, res, user);
         }
-    });
+    } catch (err) {
+        logWithRequest(req, { message: 'Id lookup error', id });
+        res.status(500).send('An error occurred.');
+    }
 }
 
-router.post('/forgotPassword', (req, res) => {
+router.post('/forgotPassword', async (req, res) => {
     logWithRequest(req);
     const username = String(req.body.username).toLowerCase().trim();
     if (!username || username.length < 1 || username.length > 32) {
@@ -207,11 +207,10 @@ router.post('/forgotPassword', (req, res) => {
         return res.status(400).json({ errors: [{ message: 'Please enter a username.' }] });
     }
 
-    db.users.find({ username }, (err, users) => {
-        if (err) {
-            logWithRequest(req, { message: 'Forgot password lookup error', username });
-            return res.status(500).json({ message: 'An error occurred' });
-        } if (!users.length) {
+    try {
+        const db = getDb();
+        const users = await db.collection('users').find({ username }).toArray();
+        if (!users.length) {
             logWithRequest(req, { message: 'Forgot password for unknown user', username });
             return res.status(500).json({ message: 'An error occurred.' });
         }
@@ -220,7 +219,7 @@ router.post('/forgotPassword', (req, res) => {
             const newPassword = buf.toString('hex');
 
             bcrypt.genSalt(10, (err, salt) => {
-                bcrypt.hash(newPassword, salt, (err, hash) => {
+                bcrypt.hash(newPassword, salt, async (err, hash) => {
                     user.password = hash;
                     const email = user.email;
 
@@ -235,12 +234,16 @@ router.post('/forgotPassword', (req, res) => {
                     };
 
                     logWithRequest(req, { message: 'Attempting to send new password', email });
-                    mailgun.messages().send(mailOptions, (error, response) => {
+                    if (!mailgun) {
+                        logWithRequest(req, { message: 'Mailgun not configured' });
+                        return res.status(500).json({ message: 'An error occurred' });
+                    }
+                    mailgun.messages().send(mailOptions, async (error, response) => {
                         if (error) {
                             logWithRequest(req, error);
                             return res.status(500).json({ message: 'An error occurred' });
                         }
-                        db.users.save(user);
+                        await db.collection('users').replaceOne({ _id: user._id }, user, { upsert: true });
                         const out = { username };
                         logWithRequest(req, { message: 'Message sent', response: response.message });
                         logWithRequest(req, { message: 'password changed for user', username });
@@ -249,10 +252,13 @@ router.post('/forgotPassword', (req, res) => {
                 });
             });
         });
-    });
+    } catch (err) {
+        logWithRequest(req, { message: 'Forgot password lookup error', username });
+        return res.status(500).json({ message: 'An error occurred' });
+    }
 });
 
-router.post('/forgotUsername', (req, res) => {
+router.post('/forgotUsername', async (req, res) => {
     logWithRequest(req);
     const email = String(req.body.email).toLowerCase().trim();
     if (!email || email.length < 1) {
@@ -260,11 +266,10 @@ router.post('/forgotUsername', (req, res) => {
         return res.status(400).json({ errors: [{ message: 'Please enter a valid email.' }] });
     }
 
-    db.users.find({ email }, (err, users) => {
-        if (err) {
-            logWithRequest(req, { message: 'Forgot email lookup error', email });
-            return res.status(500).json({ message: 'An error occurred' });
-        } if (!users.length) {
+    try {
+        const db = getDb();
+        const users = await db.collection('users').find({ email }).toArray();
+        if (!users.length) {
             logWithRequest(req, { message: 'Forgot email for unknown user', email });
             return res.status(400).json({ message: 'An error occurred' });
         }
@@ -282,6 +287,10 @@ router.post('/forgotUsername', (req, res) => {
         };
 
         logWithRequest(req, { message: 'Attempting to send username', email, username });
+        if (!mailgun) {
+            logWithRequest(req, { message: 'Mailgun not configured' });
+            return res.status(500).json({ message: 'An error occurred' });
+        }
         mailgun.messages().send(mailOptions, (error, response) => {
             if (error) {
                 logWithRequest(req, error);
@@ -292,7 +301,10 @@ router.post('/forgotUsername', (req, res) => {
             logWithRequest(req, { message: 'sent username message for user', username, email });
             return res.status(200).json(out);
         });
-    });
+    } catch (err) {
+        logWithRequest(req, { message: 'Forgot email lookup error', email });
+        return res.status(500).json({ message: 'An error occurred' });
+    }
 });
 
 router.post('/account', (req, res) => {
@@ -318,7 +330,7 @@ function account(req, res, user) {
                 }
 
                 bcrypt.genSalt(10, (err, salt) => {
-                    bcrypt.hash(newPassword, salt, (err, hash) => {
+                    bcrypt.hash(newPassword, salt, async (err, hash) => {
                         user.password = hash;
                         logWithRequest(req, { message: 'Changing PW', username: user.username });
 
@@ -327,14 +339,16 @@ function account(req, res, user) {
                             logWithRequest(req, { message: 'Changing Email', username: user.username });
                         }
 
-                        db.users.save(user);
+                        const db = getDb();
+                        await db.collection('users').replaceOne({ _id: user._id }, user, { upsert: true });
                         return res.status(200).json({ message: 'success' });
                     });
                 });
             } else if (req.body.newEmail) {
                 user.email = String(req.body.newEmail);
                 logWithRequest(req, { message: 'Changing Email', username: user.username });
-                db.users.save(user);
+                const db = getDb();
+                db.collection('users').replaceOne({ _id: user._id }, user, { upsert: true });
                 return res.status(200).json({ message: 'success' });
             }
         })
@@ -352,13 +366,14 @@ function deleteAccount(req, res, user) {
     logWithRequest(req, { message: 'Starting account delete', username: user.username });
 
     verifyPassword(user.username, String(req.body.password))
-        .then((user) => {
+        .then(async (user) => {
             if (req.body.username !== user.username) {
                 logWithRequest(req, { message: 'Bad account deletion - wrong user', requestedUsername: req.body.username, initiatedby: user.username });
                 return Promise.reject(new Error('An error occurred, please try logging out and in again.'));
             }
 
-            db.users.remove(user, true);
+            const db = getDb();
+            await db.collection('users').deleteOne({ _id: user._id });
 
             logWithRequest(req, { message: 'Completed account delete', username: user.username });
 

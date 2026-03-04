@@ -9,6 +9,7 @@ const morgan = require('morgan');
 const uuid = require('uuid');
 
 const { logger } = require('./server/log.js');
+const { connectDb } = require('./server/db.js');
 
 morgan.token('username', function getUsername (req) {
     return req.lighterpackusername
@@ -65,49 +66,59 @@ app.use('/', views);
 
 logger.info("Starting up Lighterpack...");
 
-if (config.get('environment') === 'production') {
-    webpackConfig = require('./webpack.config');
-} else {
-    webpackConfig = require('./webpack.development.config');
-}
+async function start() {
+    await connectDb();
+    logger.info("Connected to MongoDB.");
 
-webpackCompiler = webpack(webpackConfig);
+    if (config.get('environment') === 'production') {
+        webpackConfig = require('./webpack.config');
+    } else {
+        webpackConfig = require('./webpack.development.config');
+    }
 
-// Default port is 3000; we can have multiple bindings
-config.get('bindings').map(
-    (bind) => {
-        app.listen(config.get('port'), bind);
-        logger.info(`Listening on [${bind}]:${config.get('port')}`);
-    },
-);
+    webpackCompiler = webpack(webpackConfig);
 
-if (config.get('environment') !== 'production') {
-    new WebpackDevServer(webpack(webpackConfig), {
-        historyApiFallback: true,
-        disableHostCheck: true,
-        publicPath: webpackConfig.output.publicPath,
-        hot: true,
-        proxy: {
-            '*': {
-                target: `http://localhost:${config.get('port')}`,
-                secure: false,
-                changeOrigin: true,
+    // Default port is 3000; we can have multiple bindings
+    config.get('bindings').map(
+        (bind) => {
+            app.listen(config.get('port'), bind);
+            logger.info(`Listening on [${bind}]:${config.get('port')}`);
+        },
+    );
+
+    if (config.get('environment') !== 'production') {
+        new WebpackDevServer(webpack(webpackConfig), {
+            historyApiFallback: true,
+            disableHostCheck: true,
+            publicPath: webpackConfig.output.publicPath,
+            hot: true,
+            proxy: {
+                '*': {
+                    target: `http://localhost:${config.get('port')}`,
+                    secure: false,
+                    changeOrigin: true,
+                },
             },
-        },
-        stats: {
-            cached: false,
-            cachedAssets: false,
-            colors: { level: 2 },
-        },
-        watchOptions: {
-            aggregateTimeout: 300,
-            poll: 1000,
-        },
-    }).listen(config.get('devServerPort'), (err, result) => {
-        if (err) {
-            return logger.info(err);
-        }
+            stats: {
+                cached: false,
+                cachedAssets: false,
+                colors: { level: 2 },
+            },
+            watchOptions: {
+                aggregateTimeout: 300,
+                poll: 1000,
+            },
+        }).listen(config.get('devServerPort'), (err, result) => {
+            if (err) {
+                return logger.info(err);
+            }
 
-        logger.info(`Webpack dev server listening on port ${config.get('devServerPort')}`);
-    });
+            logger.info(`Webpack dev server listening on port ${config.get('devServerPort')}`);
+        });
+    }
 }
+
+start().catch((err) => {
+    logger.error("Failed to start:", err);
+    process.exit(1);
+});

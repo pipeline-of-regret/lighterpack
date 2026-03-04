@@ -8,11 +8,9 @@ const Mustache = require('mustache');
 const extend = require('node.extend');
 const markdown = require('markdown').markdown;
 const config = require('config');
-const mongojs = require('mongojs');
 const { logWithRequest, logger } = require('./log.js');
 
-const collections = ['users', 'libraries'];
-const db = mongojs(config.get('databaseUrl'), collections);
+const { getDb } = require('./db.js');
 
 const weightUtils = require('../client/utils/weight.js');
 const dataTypes = require('../client/dataTypes.js');
@@ -82,18 +80,16 @@ for (let i = 0; i < vueRoutes.length; i++) {
     });
 }
 
-router.get('/r/:id', (req, res) => {
+router.get('/r/:id', async (req, res) => {
     const id = req.params.id;
 
     if (!id) {
         res.status(400).send('No list specified!');
         return;
     }
-    db.users.find({ 'library.lists.externalId': id }, (err, users) => {
-        if (err) {
-            res.status(500).send('An error occurred.');
-            return;
-        }
+    try {
+        const db = getDb();
+        const users = await db.collection('users').find({ 'library.lists.externalId': id }).toArray();
         if (!users.length) {
             res.status(400).send('Invalid list specified.');
             return;
@@ -104,6 +100,7 @@ router.get('/r/:id', (req, res) => {
         if (!users[0] || typeof (users[0].library) === 'undefined') {
             logWithRequest(req, `Undefined users[0] for library with list ID ${id}`);
             res.status(500).send('Unknown error.');
+            return;
         }
 
         library.load(users[0].library);
@@ -139,10 +136,12 @@ router.get('/r/:id', (req, res) => {
 
         model = extend(model, templates);
         res.send(Mustache.render(shareTemplate, model));
-    });
+    } catch (err) {
+        res.status(500).send('An error occurred.');
+    }
 });
 
-router.get('/e/:id', (req, res) => {
+router.get('/e/:id', async (req, res) => {
     const id = req.params.id;
 
     if (!id) {
@@ -150,11 +149,9 @@ router.get('/e/:id', (req, res) => {
         return;
     }
 
-    db.users.find({ 'library.lists.externalId': id }, (err, users) => {
-        if (err) {
-            res.status(500).send('An error occurred.');
-            return;
-        }
+    try {
+        const db = getDb();
+        const users = await db.collection('users').find({ 'library.lists.externalId': id }).toArray();
 
         if (!users.length) {
             res.status(400).send('Invalid list specified.');
@@ -167,6 +164,7 @@ router.get('/e/:id', (req, res) => {
         if (!users[0] || typeof (users[0].library) === 'undefined') {
             logWithRequest(req, `Undefined users[0] for library with list ID ${id}`);
             res.status(500).send('Unknown error.');
+            return;
         }
 
         library.load(users[0].library);
@@ -206,10 +204,12 @@ router.get('/e/:id', (req, res) => {
         model = extend(model, templates);
         model.renderedTemplate = escape(Mustache.render(embedTemplate, model));
         res.send(Mustache.render(embedJTemplate, model));
-    });
+    } catch (err) {
+        res.status(500).send('An error occurred.');
+    }
 });
 
-router.get('/csv/:id', (req, res) => {
+router.get('/csv/:id', async (req, res) => {
     const id = req.params.id;
 
     if (!id) {
@@ -217,11 +217,9 @@ router.get('/csv/:id', (req, res) => {
         return;
     }
 
-    db.users.find({ 'library.lists.externalId': id }, (err, users) => {
-        if (err) {
-            res.status(500).send('An error occurred.');
-            return;
-        }
+    try {
+        const db = getDb();
+        const users = await db.collection('users').find({ 'library.lists.externalId': id }).toArray();
 
         if (!users.length) {
             res.status(400).send('Invalid list specified.');
@@ -234,6 +232,7 @@ router.get('/csv/:id', (req, res) => {
         if (!users[0] || typeof (users[0].library) === 'undefined') {
             logWithRequest(req, `Undefined users[0] for library with list ID ${id}`);
             res.status(500).send('Unknown error.');
+            return;
         }
 
         library.load(users[0].library);
@@ -291,7 +290,9 @@ router.get('/csv/:id', (req, res) => {
         res.setHeader('Content-Type', 'text/csv');
         res.setHeader('Content-Disposition', `attachment;filename=${filename}.csv`);
         res.send(out);
-    });
+    } catch (err) {
+        res.status(500).send('An error occurred.');
+    }
 });
 
 function init() {
