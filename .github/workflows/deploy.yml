@@ -1,0 +1,79 @@
+name: Build and Deploy Lighterpack
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      skip_build:
+        description: 'Skip build step'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: lighterpack
+  REGISTRY: ghcr.io
+
+jobs:
+  build-and-deploy:
+    name: Build and Push Container
+    runs-on: [self-hosted, ARM64, linux]
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up image name
+        id: image
+        run: |
+          IMAGE_ID=ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}
+          IMAGE_ID=$(echo $IMAGE_ID | tr '[A-Z]' '[a-z]')
+          echo "image=${IMAGE_ID}:latest" >> $GITHUB_OUTPUT
+
+      - name: Create auth config for BuildKit
+        run: |
+          mkdir -p ~/.docker
+          cat > ~/.docker/config.json <<EOF
+          {
+            "auths": {
+              "ghcr.io": {
+                "auth": "$(echo -n "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" | base64 -w 0)"
+              }
+            }
+          }
+          EOF
+
+          mkdir -p ~/.config/buildkit
+          cp ~/.docker/config.json ~/.config/buildkit/config.json
+
+      - name: Build and push container image
+        if: ${{ !inputs.skip_build }}
+        run: |
+          buildctl build \
+            --frontend dockerfile.v0 \
+            --local context=. \
+            --local dockerfile=. \
+            --output type=image,name=${{ steps.image.outputs.image }},push=true,registry.configfile=$HOME/.docker/config.json \
+            --opt platform=linux/arm64 \
+            --opt build-arg:CACHEBUST=$(date +%s) \
+            --export-cache type=registry,ref=${{ steps.image.outputs.image }}-buildcache,mode=max
+
+      - name: Restart Kubernetes deployment
+        run: |
+          kubectl rollout restart deployment/lighterpack -n lighterpack
+          echo "Rollout initiated"
+
+      - name: Deployment Summary
+        run: |
+          echo "## Lighterpack Deployment" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Container image: ${{ steps.image.outputs.image }}" >> $GITHUB_STEP_SUMMARY
+          echo "Kubernetes deployment restarted" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Access" >> $GITHUB_STEP_SUMMARY
+          echo "https://lighterpack.pig-diminished.ts.net/" >> $GITHUB_STEP_SUMMARY
